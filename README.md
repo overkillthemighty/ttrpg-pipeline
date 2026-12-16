@@ -148,7 +148,9 @@ For a session without the lavs, record just the room mic:
 - No clap is needed. Crash-safety, resume and restarts work as in lav mode.
 - If `record.ps1` finds only one microphone (or too few for the lav receivers), it asks whether to record with a single mic instead, so a missing receiver doesn't stop the session.
 - **What you lose:** no player names. Without diarization the transcript is timestamped lines with no speakers. With diarization lines are labelled *Speaker 1, Speaker 2, ...*: guesses that can split or merge people, and they aren't matched to players. Diarization is also slower, especially on CPU.
-- **Diarization setup (server, once):** make a free Hugging Face account, accept the conditions on <https://huggingface.co/pyannote/speaker-diarization-community-1>, create a *Read* token and put it in `.env` as `HF_TOKEN`. The model downloads on the first diarized job.
+- **Diarization setup (server, once):** make a free Hugging Face account, accept the conditions on <https://huggingface.co/pyannote/speaker-diarization-community-1> **with the same account**, create a *Read* token and put it in `.env` as `HF_TOKEN`. A *fine-grained* token also needs the permission "Read access to contents of all public gated repos you can access". The model downloads on the first diarized job.
+- **If speaker guessing can't run:** a diarized job first checks with Hugging Face that the token can download the speaker model. If it can't, the job fails within seconds and says why: the token is wrong or expired, or its account hasn't accepted the model's conditions. Fix that and press **Retry**.
+- **If speaker guessing fails part-way:** the transcript is saved before speakers are guessed. The job fails, but leaves the transcript without speaker labels under **Results**, and **Retry** only redoes speaker guessing, not the transcription.
 - Results use the same file names and Nextcloud folders as lav sessions (`lav_mix.flac` is then the room recording).
 - In the dashboard, choose **Upload → Room mic only**. It asks for the number of people at the table, including the DM, which is used for speaker guessing.
 

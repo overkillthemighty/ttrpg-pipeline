@@ -1,7 +1,11 @@
 """Runs one job end to end. Invoked by the worker as: python -m app.pipeline.runner <job_id>
 
 Stages (each caches its output under work/, so Retry resumes after the last good stage):
-  validate -> sync (raw uploads only) -> preprocess -> mix -> transcribe -> assign -> publish -> cleanup
+  validate -> sync (raw uploads only) -> preprocess -> mix -> transcribe -> diarize (room mic + speaker
+  guessing only) -> assign -> publish -> cleanup
+
+Speaker guessing runs after the transcript is cached, so if it fails a retry only redoes that step, and the
+job still leaves an unlabelled transcript to download.
 
 A raw upload can pause after the clap search (status "review", see jobs.resync); the job page then
 asks how to sync and queues the job again.
@@ -26,6 +30,8 @@ STAGES = {
     "validate": (0, 2), "sync": (2, 6), "preprocess": (6, 10), "mix": (10, 11),
     "transcribe": (11, 93), "assign": (93, 96), "publish": (96, 100),
 }
+# Room mic with speaker guessing: diarization takes a good share of the time too.
+STAGES_DIARIZE = {**STAGES, "transcribe": (11, 70), "diarize": (70, 93)}
 
 
 class Runner:
@@ -42,6 +48,8 @@ class Runner:
         self._stage = "validate"
         self.sync_report: dict | None = None
         self.sync_sig: str | None = None   # changes whenever the synced audio changes
+        self.diarize = bool(self.opts.get("mode") == "single" and self.opts.get("diarize"))
+        self.stages = STAGES_DIARIZE if self.diarize else STAGES
 
     # ------------------------------------------------------------ logging / progress
     def log(self, msg: str) -> None:
@@ -50,7 +58,7 @@ class Runner:
         self.log_fh.flush()
 
     def progress(self, stage: str, frac: float, message: str, force: bool = False) -> None:
-        a, b = STAGES[stage]
+        a, b = self.stages[stage]
         pct = round(a + (b - a) * max(0.0, min(1.0, frac)), 1)
         now = time.time()
         if force or now - self._last_db >= 1.0:
@@ -107,9 +115,14 @@ class Runner:
             self.log("WARNING: track lengths differ by more than 2 minutes")
 
         is_single = self.opts.get("mode") == "single"
+        diarize = self.diarize
         if is_single:
             self.log("Single-mic job: no lav sync or lav-based speaker assignment"
-                     + ("; speakers will be guessed by diarization" if self.opts.get("diarize") else ""))
+                     + ("; speakers will be guessed by diarization" if diarize else ""))
+        if diarize:
+            # Seconds now instead of failing after the whole transcription.
+            self.progress("validate", 0.5, "Checking access to the speaker model", force=True)
+            transcribe.check_diarize_access(settings.diarize_model, settings.hf_token, self.log)
 
         # sync (raw multi-track uploads only)
         if job["synced"] or is_single:
@@ -143,11 +156,7 @@ class Runner:
         # transcribe
         device, compute_type = transcribe.pick_device(settings.device, settings.compute_type)
         model = self.opts.get("whisper_model") or (settings.whisper_model if device == "cuda" else settings.whisper_model_cpu)
-        diarize = bool(is_single and self.opts.get("diarize"))
         params = self._with_sync({"model": model, "language": self.opts.get("language", settings.language)})
-        if diarize:
-            params.update(diarize=True, min_speakers=self.opts.get("min_speakers"),
-                          max_speakers=self.opts.get("max_speakers"), diarize_model=settings.diarize_model)
         trn_dir = self.work / "transcript"
         cached = self.cached("transcribe", params)
         if cached is None:
@@ -157,13 +166,15 @@ class Runner:
                 mix_path, trn_dir, model=model, language=params["language"], device=device,
                 compute_type=compute_type, batch_size=int(self.opts.get("batch_size", settings.batch_size)),
                 threads=settings.threads, log=self.log,
-                progress=lambda f, m: self.progress("transcribe", f, m),
-                diarize=diarize, min_speakers=self.opts.get("min_speakers"), max_speakers=self.opts.get("max_speakers"),
-                diarize_model=settings.diarize_model, hf_token=settings.hf_token)
+                progress=lambda f, m: self.progress("transcribe", f, m))
             self.log(f"Transcription took {(time.time() - t0) / 60:.1f} min")
             self.mark("transcribe", params, {"path": str(path)})
         else:
             path = Path(cached["path"])
+
+        # diarize (room mic + speaker guessing): its own stage, so a failure keeps the transcript
+        if diarize:
+            path = self._diarize(mix_path, path, params, device, job)
 
         # assign speakers (always re-run: it's fast and options may have changed)
         self.begin("assign", "Assigning speakers")
@@ -183,6 +194,40 @@ class Runner:
             results["sync"] = self.sync_report
         self._publish(job, results)
         return True
+
+    def _diarize(self, mix_path: Path, transcript: Path, trn_params: dict, device: str, job: dict) -> Path:
+        params = {**trn_params, "min_speakers": self.opts.get("min_speakers"),
+                  "max_speakers": self.opts.get("max_speakers"), "diarize_model": settings.diarize_model}
+        cached = self.cached("diarize", params)
+        if cached is not None:
+            return Path(cached["path"])
+        self.begin("diarize", "Identifying speakers")
+        t0 = time.time()
+        try:
+            out = transcribe.diarize(
+                mix_path, transcript, self.work / "transcript" / "diarized.json", device=device, log=self.log,
+                progress=lambda f, m: self.progress("diarize", f, m),
+                min_speakers=self.opts.get("min_speakers"), max_speakers=self.opts.get("max_speakers"),
+                diarize_model=settings.diarize_model, hf_token=settings.hf_token)
+        except Exception as e:
+            # Don't lose the transcript: leave an unlabelled one to download, then fail so Retry
+            # (which reuses the cached transcription) only redoes the speaker step.
+            self.log("Speaker guessing failed; writing the transcript without speaker labels")
+            try:
+                single.run(str(transcript), str(self.final / "transcript_lav_assigned.json"),
+                           str(self.final / "transcript_lav_assigned.csv"), str(self.final / "transcript_lav_assigned.md"),
+                           diarized=False, title=f"TTRPG Transcript ({job['session_date']})", log=self.log)
+                audio.encode_flac(mix_path, self.final / "lav_mix.flac", self.log)
+                saved = " The transcript without speaker labels is under Results."
+            except Exception as e2:   # never hide the real error behind this one
+                self.log(f"Couldn't write the unlabelled transcript: {e2}")
+                saved = ""
+            reason = str(e).rstrip(". ")
+            raise RuntimeError(f"Speaker guessing failed: {reason}.{saved} Retry only redoes speaker guessing; "
+                               "the transcription is kept.") from e
+        self.log(f"Speaker guessing took {(time.time() - t0) / 60:.1f} min")
+        self.mark("diarize", params, {"path": str(out)})
+        return out
 
     # ------------------------------------------------------------ clap sync
     def _with_sync(self, params: dict) -> dict:

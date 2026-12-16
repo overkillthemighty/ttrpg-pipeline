@@ -12,8 +12,10 @@ Docker server, labels each line with the speaker, and publishes the results to N
     `worker.py` runs one job at a time in a child process, `recordings.py` browser recordings (chunk upload,
     assembly, clap alignment), `manage.py` CLI (reset-password, list-users),
     `updates.py` update tracker (running commit from the `../.git` mount vs GitHub; admin banner, footer version)
-  - `app/pipeline/` `runner.py` stages: validate, sync, preprocess, mix, transcribe (WhisperX CLI), assign
-    (lav bleed matrix) or `single.py` (room mic, optional diarization), encode `lav_mix.flac`, publish (WebDAV)
+  - `app/pipeline/` `runner.py` stages: validate, sync, preprocess, mix, transcribe (WhisperX CLI, no
+    diarization), diarize (room mic + speaker guessing only: `diarize_step.py` in a child process, after the
+    transcript is cached; HF access is checked at validate), assign (lav bleed matrix) or `single.py`
+    (room mic), encode `lav_mix.flac`, publish (WebDAV)
   - `app/static/` `app.js` (dashboard), `record.js` (browser recorder, IndexedDB), `app.css`, `mic-test.html`
   - `client/` PowerShell laptop scripts (record.ps1, Sync-TTRPGLavs.ps1, Submit-Session.ps1, TTRPG.Common.ps1),
     served as a zip from /client (optionally with a prefilled config.json and new API key)

@@ -16,9 +16,11 @@ PROGRESS_RE = re.compile(r"Progress:\s*([0-9]+(?:\.[0-9]+)?)%")
 TQDM_RE = re.compile(r"^\s*(\d{1,3})%\|.*?\|\s*([0-9.]+\s*[A-Za-z]*)/([0-9.]+\s*[A-Za-z]*)")
 
 # Share of the transcribe stage given to each phase: (load end, transcription end, alignment end).
-# The rest (if any) is diarization.
-PHASES_PLAIN = (0.05, 0.85, 1.0)
-PHASES_DIARIZE = (0.05, 0.65, 0.75)
+PHASES = (0.05, 0.85, 1.0)
+
+# WhisperX 3.8's default speaker model. It is "gated": the Hugging Face account behind HF_TOKEN must accept
+# its conditions once on the model's page before the token can download it.
+DEFAULT_DIARIZE_MODEL = "pyannote/speaker-diarization-community-1"
 
 
 def _mmss(seconds: float) -> str:
@@ -32,13 +34,13 @@ class _Tracker:
     """Turns WhisperX output into stage progress with a message, ETA, and an elapsed-time heartbeat.
 
     Phases: load (model download/load, voice detection; no real progress available)
-    -> transcribe ("Progress: x%" lines) -> align (a second "Progress: x%" run)
-    -> diarize (optional; no progress available).
+    -> transcribe ("Progress: x%" lines) -> align (a second "Progress: x%" run).
+    Speaker guessing is a separate step (diarize() below).
     """
 
-    def __init__(self, progress: Callable[[float, str], None], diarize: bool = False):
+    def __init__(self, progress: Callable[[float, str], None]):
         self._progress = progress
-        self.load_end, self.trans_end, self.align_end = PHASES_DIARIZE if diarize else PHASES_PLAIN
+        self.load_end, self.trans_end, self.align_end = PHASES
         self._lock = threading.Lock()
         self.phase = "load"
         self.phase_started = time.time()
@@ -96,8 +98,6 @@ class _Tracker:
                 self._enter("speech", "Detecting speech")
             elif "performing alignment" in low and self.phase != "align":
                 self._enter("align", "Aligning words")
-            elif "performing diarization" in low and self.phase != "diarize":
-                self._enter("diarize", "Identifying speakers")
             elif self.phase == "transcribe" and self.last_pct >= 99.99 and "align" in low:
                 self._enter("align_load", "Loading the alignment model")
             else:
@@ -111,7 +111,7 @@ class _Tracker:
         self.first_pct = None
         self.last_pct = -1.0
         self.frac = {"speech": self.load_end, "transcribe": self.load_end, "align_load": self.trans_end,
-                     "align": self.trans_end, "diarize": self.align_end}.get(phase, self.frac)
+                     "align": self.trans_end}.get(phase, self.frac)
 
     def _emit(self) -> None:
         msg = self.base_msg + (f": {self.detail}" if self.detail else "")
@@ -152,40 +152,55 @@ def whisperx_cmd() -> list[str]:
     return [exe] if exe else [sys.executable, "-m", "whisperx"]
 
 
-def transcribe(audio: Path, out_dir: Path, *, model: str, language: str, device: str, compute_type: str,
-               batch_size: int, threads: int, log: Callable[[str], None],
-               progress: Callable[[float, str], None], diarize: bool = False,
-               min_speakers: int | None = None, max_speakers: int | None = None,
-               diarize_model: str = "", hf_token: str = "") -> Path:
-    """Run WhisperX; progress(fraction 0..1, message). Returns the JSON transcript path.
+class _StepTracker:
+    """Progress for a step that prints "Progress: x%" lines: message with ETA, plus a heartbeat."""
 
-    With diarize=True each segment/word gets a "speaker" (SPEAKER_00, ...). The Hugging Face
-    token is passed in the environment, never on the command line (which is logged).
-    """
-    out_dir.mkdir(parents=True, exist_ok=True)
-    cmd = whisperx_cmd() + [
-        str(audio), "--model", model, "--language", language, "--device", device,
-        "--compute_type", compute_type, "--batch_size", str(batch_size),
-        "--output_format", "json", "--output_dir", str(out_dir),
-        "--print_progress", "True", "--verbose", "False", "--log-level", "info",
-    ]
-    if threads > 0:
-        cmd += ["--threads", str(threads)]
-    if diarize:
-        cmd += ["--diarize"]
-        if min_speakers:
-            cmd += ["--min_speakers", str(min_speakers)]
-        if max_speakers:
-            cmd += ["--max_speakers", str(max_speakers)]
-        if diarize_model:
-            cmd += ["--diarize_model", diarize_model]
-    log("$ " + " ".join(cmd))
-    env = dict(os.environ, PYTHONUNBUFFERED="1")
-    if hf_token:
-        env["HF_TOKEN"] = hf_token
+    def __init__(self, progress: Callable[[float, str], None], msg: str):
+        self._progress, self.msg = progress, msg
+        self.started = time.time()
+        self.first: tuple[float, float] | None = None
+        self.frac, self.detail = 0.0, ""
+        self._stop = threading.Event()
+        self._emit()
+        self._thread = threading.Thread(target=self._beat, daemon=True)
+        self._thread.start()
+
+    def whisper_progress(self, pct: float) -> None:
+        now = time.time()
+        self.first = self.first or (now, pct)
+        self.frac, self.detail = pct / 100, f"{pct:.0f}%"
+        t0, p0 = self.first
+        if pct - p0 >= 2 and now - t0 >= 20:
+            self.detail += f", about {_mmss((now - t0) * (100 - pct) / (pct - p0))} left"
+        self._emit()
+
+    def download(self, pct: int, done: str, total: str) -> str | None:
+        self.detail = f"downloading model files (first run only): {pct}% of {total}"
+        self._emit()
+        return f"Downloading model files: {pct}% of {total}" if pct in (0, 100) else None
+
+    def hint(self, line: str) -> None:
+        pass
+
+    def _emit(self) -> None:
+        msg = self.msg + (f": {self.detail}" if self.detail else "")
+        if "left" not in msg:
+            msg += f" ({_mmss(time.time() - self.started)} so far)"
+        self._progress(self.frac, msg)
+
+    def _beat(self) -> None:
+        while not self._stop.wait(5):
+            self._emit()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=2)
+
+
+def _run(cmd: list[str], env: dict, tracker, log: Callable[[str], None], what: str) -> None:
+    """Run a child process, feeding its output to the tracker and the job log. Raises on failure."""
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
                             bufsize=1, env=env)
-    tracker = _Tracker(progress, diarize=diarize)
     recent: list[str] = []
     assert proc.stdout is not None
     try:
@@ -211,11 +226,120 @@ def transcribe(audio: Path, out_dir: Path, *, model: str, language: str, device:
     rc = proc.wait()
     if rc != 0:
         hint = f": {recent[-1][:300]}" if recent else ""
-        raise RuntimeError(f"WhisperX failed with exit code {rc}{hint}")
+        raise RuntimeError(f"{what} failed with exit code {rc}{hint}")
+
+
+def transcribe(audio: Path, out_dir: Path, *, model: str, language: str, device: str, compute_type: str,
+               batch_size: int, threads: int, log: Callable[[str], None],
+               progress: Callable[[float, str], None]) -> Path:
+    """Run WhisperX (transcription + word alignment); progress(fraction 0..1, message).
+    Returns the JSON transcript path."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cmd = whisperx_cmd() + [
+        str(audio), "--model", model, "--language", language, "--device", device,
+        "--compute_type", compute_type, "--batch_size", str(batch_size),
+        "--output_format", "json", "--output_dir", str(out_dir),
+        "--print_progress", "True", "--verbose", "False", "--log-level", "info",
+    ]
+    if threads > 0:
+        cmd += ["--threads", str(threads)]
+    log("$ " + " ".join(cmd))
+    _run(cmd, dict(os.environ, PYTHONUNBUFFERED="1"), _Tracker(progress), log, "WhisperX")
     out = out_dir / (audio.stem + ".json")
     if not out.exists():
         found = sorted(out_dir.glob("*.json"))
         if not found:
             raise RuntimeError("WhisperX finished but wrote no JSON transcript")
         out = found[0]
+    return out
+
+
+# ---------------------------------------------------------------- speaker guessing (diarization)
+
+class DiarizeAccessError(RuntimeError):
+    """Hugging Face won't hand this server the speaker model: fixing it needs a person, not a retry."""
+
+
+def access_help(model: str) -> str:
+    return (f"Sign in to huggingface.co as the account that made HF_TOKEN, open https://huggingface.co/{model} "
+            "and accept the conditions (access is usually granted at once). A fine-grained token also needs "
+            "\"Read access to contents of all public gated repos you can access\"; a classic Read token works as it is. "
+            "Then press Retry.")
+
+
+def check_diarize_access(model: str, token: str, log: Callable[[str], None]) -> None:
+    """Ask Hugging Face, in a second or two, whether HF_TOKEN may download the speaker model.
+
+    Raises DiarizeAccessError when it clearly may not. If Hugging Face can't be reached the check only
+    logs a warning: the model may already be cached, and diarization will report any real problem itself.
+    """
+    model = model or DEFAULT_DIARIZE_MODEL
+    if Path(model).exists() or "/" not in model:
+        return  # a local model folder: nothing to ask Hugging Face
+    import httpx
+    url = f"https://huggingface.co/{model}/resolve/main/config.yaml"
+    try:
+        r = httpx.head(url, headers={"Authorization": f"Bearer {token}"} if token else {},
+                       timeout=15, follow_redirects=False)
+    except httpx.HTTPError as e:
+        log(f"WARNING: couldn't reach Hugging Face to check access to {model} ({e}); trying anyway")
+        return
+    code = r.headers.get("x-error-code", "")
+    if r.status_code < 400:
+        log(f"Hugging Face access to {model}: OK")
+        return
+    if code == "GatedRepo" or r.status_code in (401, 403):
+        # Hugging Face answers a gated model the same way for a bad token and for terms not accepted.
+        if not _token_valid(token):
+            raise DiarizeAccessError("Hugging Face rejected HF_TOKEN (wrong, expired or deleted token). Create a Read "
+                                     "token at https://huggingface.co/settings/tokens, put it in the server's .env as "
+                                     "HF_TOKEN and restart the server, then press Retry.")
+        raise DiarizeAccessError(f"Hugging Face refused the speaker model {model}: the account behind HF_TOKEN "
+                                 f"hasn't been given access to it yet. {access_help(model)}")
+    if code == "RepoNotFound" or r.status_code == 404:
+        log(f"WARNING: Hugging Face says {model} doesn't exist or has no config.yaml (check DIARIZE_MODEL); trying anyway")
+    else:
+        log(f"WARNING: Hugging Face answered HTTP {r.status_code} when checking {model}; trying anyway")
+
+
+def _token_valid(token: str) -> bool:
+    """Does Hugging Face accept this token at all? (True if it can't tell, so the access advice is shown.)"""
+    if not token:
+        return False
+    import httpx
+    try:
+        r = httpx.get("https://huggingface.co/api/whoami-v2", headers={"Authorization": f"Bearer {token}"}, timeout=15)
+    except httpx.HTTPError:
+        return True
+    return r.status_code != 401
+
+
+def diarize(audio: Path, transcript: Path, out: Path, *, device: str, log: Callable[[str], None],
+            progress: Callable[[float, str], None], min_speakers: int | None = None,
+            max_speakers: int | None = None, diarize_model: str = "", hf_token: str = "") -> Path:
+    """Label each segment/word of a finished transcript with a speaker (SPEAKER_00, ...).
+
+    The Hugging Face token is passed in the environment, never on the command line (which is logged)."""
+    cmd = [sys.executable, "-m", "app.pipeline.diarize_step", str(audio), str(transcript), str(out),
+           "--device", device]
+    if diarize_model:
+        cmd += ["--model", diarize_model]
+    if min_speakers:
+        cmd += ["--min", str(min_speakers)]
+    if max_speakers:
+        cmd += ["--max", str(max_speakers)]
+    log("$ " + " ".join(cmd))
+    env = dict(os.environ, PYTHONUNBUFFERED="1")
+    if hf_token:
+        env["HF_TOKEN"] = hf_token
+    try:
+        _run(cmd, env, _StepTracker(progress, "Identifying speakers"), log, "Speaker guessing")
+    except RuntimeError as e:
+        text = str(e)
+        if any(k in text.lower() for k in ("gated", "401", "403", "restricted", "accept the user conditions")):
+            model = diarize_model or DEFAULT_DIARIZE_MODEL
+            raise DiarizeAccessError(f"{text}. {access_help(model)}") from e
+        raise
+    if not out.exists():
+        raise RuntimeError("Speaker guessing finished but wrote no transcript")
     return out
